@@ -1,0 +1,13 @@
+cluster_logs/
+data/
+results/
+background/
+
+
+
+# python stuff
+.venv/
+
+__pycache__/
+*.pt
+*.npy
