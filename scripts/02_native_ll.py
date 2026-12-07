@@ -7,7 +7,8 @@ from evo2 import Evo2
 
 in_tsv = sys.argv[1]
 out_dir = sys.argv[2]
-batch_size = 32
+batch_size = int(sys.argv[3]) if len(sys.argv) > 3 else 32
+only = sys.argv[4].split(",") if len(sys.argv) > 4 else None
 
 left_adapter = "ACTGGCCGCTTGACG"
 right_adapter = "CACTGCGGCTCCTGC"
@@ -21,6 +22,9 @@ contexts = {
     "adapters": lambda s: left_adapter + s + right_adapter,
     "revcomp": revcomp,
 }
+if only:
+    contexts = {k: v for k, v in contexts.items() if k in only}
+print("batch size", batch_size, "contexts", list(contexts))
 
 with open(in_tsv) as f:
     rows = list(csv.DictReader(f, delimiter="\t"))
@@ -35,6 +39,8 @@ def logprobs(seqs):
         logits = model(toks)[0].float()
     lp = torch.log_softmax(logits[:, :-1], dim=-1)
     return lp.gather(-1, toks[:, 1:].unsqueeze(-1)).squeeze(-1).cpu()
+
+suffix = "" if batch_size == 32 else f"_b{batch_size}"
 
 for name, transform in contexts.items():
     t0 = time.time()
@@ -60,7 +66,7 @@ for name, transform in contexts.items():
     batched = out[ids.index(first_id)]
     print(f"{name} batch-vs-alone max abs diff {(alone - batched).abs().max().item():.2e}")
 
-    torch.save({"seq_id": ids, "logprob": out, "context": name,
+    torch.save({"seq_id": ids, "logprob": out, "context": name, "batch_size": batch_size,
                 "left_adapter": left_adapter, "right_adapter": right_adapter},
-               f"{out_dir}/native_ll_{name}.pt")
+               f"{out_dir}/native_ll_{name}{suffix}.pt")
     print(f"{name} done: {len(ids)} seqs in {time.time() - t0:.0f}s, peak mem {torch.cuda.max_memory_allocated() / 1e9:.1f} GB", flush=True)
