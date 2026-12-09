@@ -37,3 +37,13 @@ d41 = d[d["library"] == "OL41"]
 
 w = d41.pivot(index="variant_pair_group_id", columns="oligo", values="interaction_log2_skew")
 w.head()
+
+# %%
+both = w[["left_var1", "right_var2"]].dropna()
+print("pairs measured in both windows:", len(both))
+print("Pearson r:", both["left_var1"].corr(both["right_var2"]))
+
+# %%
+ranks = both.rank()
+print("Spearman r:", ranks["left_var1"].corr(ranks["right_var2"]))
+both.plot.scatter(x="left_var1", y="right_var2", s=4, alpha=0.4)
