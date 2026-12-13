@@ -7,5 +7,6 @@ dependencies = [
     "matplotlib>=3.11.2",
     "pandas>=3.1.1",
     "pyarrow>=26.0.1",
+    "scikit-learn>=1.10.0",
     "scipy>=1.18.1",
 ]
