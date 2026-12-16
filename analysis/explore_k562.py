@@ -166,3 +166,199 @@ for t in states:
 print("interaction norm", round(inter.norm().item(), 4))
 print("interaction nonzero", int((inter != 0).sum()))
 print("ratio", round((inter.norm() / torch.stack(list(z.values())).norm(dim=1).mean()).item(), 4))
+
+
+# %%
+sid_cols = ["sid_" + t for t in states]
+oligos = all_d.drop_duplicates(subset=["variant_pair_group_id"] + sid_cols)
+
+per_pair = oligos.groupby("variant_pair_group_id").size()
+print("pairs", len(per_pair), "unique oligos", len(oligos))
+print(per_pair.describe())
+print("sae_mean calls", 4 * len(oligos))
+
+# %%
+import time
+import numpy as np
+
+records = []
+t0 = time.time()
+for i, (pid, g) in enumerate(oligos.groupby("variant_pair_group_id")):
+    acc = torch.zeros(D_SAE)
+    norms, hap_norms = [], []
+    for _, r in g.iterrows():
+        z = {t: sae_mean(r["sid_" + t]) for t in states}
+        v = z["aa"] - z["ar"] - z["ra"] + z["rr"]
+        acc += v
+        norms.append(v.norm().item())
+        hap_norms.append(torch.stack(list(z.values())).norm(dim=1).mean().item())
+    acc /= len(g)
+    records.append({
+        "variant_pair_group_id": pid,
+        "n_oligos": len(g),
+        "norm_of_mean": acc.norm().item(),
+        "mean_of_norms": float(np.mean(norms)),
+        "hap_norm": float(np.mean(hap_norms)),
+    })
+    if (i + 1) % 500 == 0:
+        print(i + 1, "pairs", round(time.time() - t0), "s")
+
+sae = pd.DataFrame(records).set_index("variant_pair_group_id")
+sae["ratio"] = sae["norm_of_mean"] / sae["hap_norm"]
+print(sae.shape, round(time.time() - t0), "s")
+print(sae.describe())
+
+# %%
+ev = pairs.join(sae, rsuffix="_sae")
+print("oligo counts agree:", (ev["n_oligos"] == ev["n_oligos_sae"]).all())
+ev = ev[ev["active"]]
+y = ev["siraj_interacting"]
+
+print("active pairs", len(ev), "positives", int(y.sum()), "chance AUPRC", round(y.mean(), 3))
+for col in ["norm_of_mean", "mean_of_norms", "ratio"]:
+    print(col, "AUROC", round(roc_auc_score(y, ev[col]), 3),
+          "AUPRC", round(average_precision_score(y, ev[col]), 3))
+print("distance", "AUROC", round(roc_auc_score(y, -ev["distance"]), 3),
+      "AUPRC", round(average_precision_score(y, -ev["distance"]), 3))
+
+print()
+print(ev[["norm_of_mean", "mean_of_norms", "ratio", "distance"]].corr(method="spearman")["distance"].round(3))
+
+
+# %%
+pair_ids = list(pairs.index)
+pos = {pid: i for i, pid in enumerate(pair_ids)}
+X = torch.zeros(len(pair_ids), D_SAE)
+
+t0 = time.time()
+for pid, g in oligos.groupby("variant_pair_group_id"):
+    acc = torch.zeros(D_SAE)
+    for _, r in g.iterrows():
+        z = {t: sae_mean(r["sid_" + t]) for t in states}
+        acc += z["aa"] - z["ar"] - z["ra"] + z["rr"]
+    X[pos[pid]] = acc / len(g)
+
+print(X.shape, round(time.time() - t0), "s", round(X.element_size() * X.nelement() / 1e6), "MB")
+torch.save({"pair_ids": pair_ids, "X": X}, "../data/pair_interaction_sae.pt")
+
+
+# %%
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupKFold, cross_val_predict
+
+blob = torch.load("../data/pair_interaction_sae.pt", weights_only=False)
+idx = pd.Index(blob["pair_ids"])
+mask = pairs.loc[idx, "active"].to_numpy()
+
+Xa = blob["X"].numpy()[mask]
+sub = pairs.loc[idx[mask]]
+y = sub["siraj_interacting"].to_numpy().astype(int)
+groups = sub["component_id"].to_numpy()
+print(Xa.shape, "positives", y.sum(), "groups", len(np.unique(groups)))
+
+cv = GroupKFold(n_splits=5)
+rng = np.random.default_rng(0)
+y_shuf = rng.permutation(y)
+
+for C in [0.001, 0.01, 0.1, 1.0]:
+    model = LogisticRegression(C=C, max_iter=2000)
+    p = cross_val_predict(model, Xa, y, groups=groups, cv=cv, method="predict_proba")[:, 1]
+    ps = cross_val_predict(model, Xa, y_shuf, groups=groups, cv=cv, method="predict_proba")[:, 1]
+    print("C", C,
+          "AUROC", round(roc_auc_score(y, p), 3),
+          "AUPRC", round(average_precision_score(y, p), 3),
+          "| shuffled", round(roc_auc_score(y_shuf, ps), 3), round(average_precision_score(y_shuf, ps), 3))
+
+
+
+
+# %%
+def evaluate(X, y, groups, alphas=(1000, 100, 10, 1), seed=0):
+    cv = GroupKFold(n_splits=5)
+    y_shuf = np.random.default_rng(seed).permutation(y)
+    for a in alphas:
+        m = LogisticRegression(alpha=a, max_iter=2000)
+        p = cross_val_predict(m, X, y, groups=groups, cv=cv, method="predict_proba")[:, 1]
+        ps = cross_val_predict(m, X, y_shuf, groups=groups, cv=cv, method="predict_proba")[:, 1]
+        print("alpha", a,
+              "AUROC", round(roc_auc_score(y, p), 3),
+              "AUPRC", round(average_precision_score(y, p), 3),
+              "| shuffled", round(roc_auc_score(y_shuf, ps), 3),
+              round(average_precision_score(y_shuf, ps), 3))
+
+def hid_mean(sid):
+    si, ri = lookup[sid]
+    return shards[si]["hidden_mean_from_pos10"][ri].float()
+
+Xh = torch.zeros(len(pair_ids), 4096)
+for pid, g in oligos.groupby("variant_pair_group_id"):
+    acc = torch.zeros(4096)
+    for _, r in g.iterrows():
+        z = {t: hid_mean(r["sid_" + t]) for t in states}
+        acc += z["aa"] - z["ar"] - z["ra"] + z["rr"]
+    Xh[pos[pid]] = acc / len(g)
+
+torch.save({"pair_ids": pair_ids, "X": Xh}, "../data/pair_interaction_hidden.pt")
+
+Xha = Xh.numpy()[mask]
+hnorm = np.linalg.norm(Xha, axis=1)
+print("hidden zero-shot norm AUROC", round(roc_auc_score(y, hnorm), 3),
+      "AUPRC", round(average_precision_score(y, hnorm), 3))
+evaluate(Xha, y, groups)
+
+# %%
+key = ["variant_pair_group_id"] + sid_cols
+ctrl = all_d.groupby(key, as_index=False).agg(
+    component_id=("component_id", "first"),
+    ar_label=("altref_label", "max"),
+    ra_label=("refalt_label", "max"),
+)
+ctrl = ctrl.dropna(subset=["ar_label", "ra_label"])
+print("oligos", len(ctrl), "AR emVar", int(ctrl["ar_label"].sum()), "RA emVar", int(ctrl["ra_label"].sum()))
+
+feats, yc, gc = [], [], []
+for r in ctrl.itertuples():
+    rr = hid_mean(r.sid_rr)
+    feats.append(hid_mean(r.sid_ar) - rr); yc.append(int(r.ar_label)); gc.append(r.component_id)
+    feats.append(hid_mean(r.sid_ra) - rr); yc.append(int(r.ra_label)); gc.append(r.component_id)
+
+Xc = torch.stack(feats).numpy()
+yc = np.array(yc)
+gc = np.array(gc)
+print(Xc.shape, "positives", yc.sum(), "rate", round(yc.mean(), 3))
+
+cnorm = np.linalg.norm(Xc, axis=1)
+print("zero-shot norm AUROC", round(roc_auc_score(yc, cnorm), 3),
+      "AUPRC", round(average_precision_score(yc, cnorm), 3))
+evaluate(Xc, yc, gc)
+
+# %%
+def snv_diff(a, b):
+    if len(a) != len(b):
+        return None
+    d = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+    if len(d) != 1:
+        return None
+    return d[0], a[d[0]], b[d[0]]
+
+recs = []
+for r in oligos.itertuples():
+    for tag, col in [("ar", "altref_sequence"), ("ra", "refalt_sequence")]:
+        d = snv_diff(r.sequence, getattr(r, col))
+        if d is None:
+            continue
+        recs.append({"sid_rr": r.sid_rr, "sid_var": getattr(r, "sid_" + tag),
+                     "pos": d[0], "ref": d[1], "alt": d[2], "component_id": r.component_id})
+
+diag = pd.DataFrame(recs)
+print(len(diag), "SNV states of", 2 * len(oligos))
+print(diag["alt"].value_counts())
+
+Xd = torch.stack([hid_mean(r.sid_var) - hid_mean(r.sid_rr) for r in diag.itertuples()]).numpy()
+print(Xd.shape, "norm median", round(float(np.median(np.linalg.norm(Xd, axis=1))), 4))
+
+from sklearn.model_selection import cross_val_score
+m = LogisticRegression(alpha=10, max_iter=2000)
+acc = cross_val_score(m, Xd, diag["alt"], groups=diag["component_id"], cv=GroupKFold(n_splits=5))
+print("alt base accuracy", round(acc.mean(), 3),
+      "majority class", round(diag["alt"].value_counts(normalize=True).max(), 3))
