@@ -67,7 +67,7 @@ both_act.plot.scatter(x="left_var1", y="right_var2", s=4, alpha=0.4)
 
 
 # %%
-s21 = pd.read_csv("/Users/shriram/Documents/PhD/Side projects/open source/claude-stuff/epiSAE/data/siraj_table21_nonadditive.tsv", sep="\t")
+s21 = pd.read_csv("../data/siraj_table21_nonadditive.tsv", sep="\t") # changed to relative path
 print(s21["Cell type"].value_counts())
 
 s21_pairs = set(zip(s21["Variant 1"], s21["Variant 2"])) | set(zip(s21["Variant 2"], s21["Variant 1"]))
@@ -108,3 +108,61 @@ score = -p["distance"]
 print("active pairs:", len(p), "fraction interacting:", round(y.mean(), 3))
 print("distance AUROC:", round(roc_auc_score(y, score), 3))
 print("distance AUPRC:", round(average_precision_score(y, score), 3))
+
+
+# %%
+import hashlib
+
+states = {"rr": "sequence", "ar": "altref_sequence", "ra": "refalt_sequence", "aa": "altalt_sequence"}
+for tag, col in states.items():
+    all_d["sid_" + tag] = [hashlib.sha1(s.encode()).hexdigest()[:16] for s in all_d[col]]
+
+useq = pd.read_csv("../data/unique_sequences.tsv", sep="\t")
+known = set(useq["seq_id"])
+for tag in states:
+    missing = (~all_d["sid_" + tag].isin(known)).sum()
+    print(tag, "missing", missing)
+
+# %%
+import torch
+import glob
+
+shard_files = sorted(glob.glob("../data/shard_*_main.pt"))
+shards = [torch.load(f, map_location="cpu") for f in shard_files]
+
+lookup = {}
+for si, sh in enumerate(shards):
+    for ri, sid in enumerate(sh["seq_ids"]):
+        lookup[sid] = (si, ri)
+
+print("shards", len(shards), "sequences", len(lookup))
+print("k", shards[0]["k"], "skip", shards[0]["skip"])
+
+known_sids = set(lookup)
+for tag in states:
+    print(tag, "found", all_d["sid_" + tag].isin(known_sids).all())
+
+# %%
+D_SAE = 32768
+
+def sae_mean(sid):
+    si, ri = lookup[sid]
+    idx = shards[si]["sae_idx"][ri][10:]
+    val = shards[si]["sae_val"][ri][10:]
+    out = torch.zeros(D_SAE)
+    out.index_add_(0, idx.reshape(-1).long(), val.reshape(-1).float())
+    return out / idx.shape[0]
+
+row = all_d[all_d["siraj_interacting"]].iloc[0]
+z = {t: sae_mean(row["sid_" + t]) for t in states}
+inter = z["aa"] - z["ar"] - z["ra"] + z["rr"]
+
+print("pair", row["variant_pair_group_id"], "distance", row["distance"])
+for t in states:
+    si, ri = lookup[row["sid_" + t]]
+    print(t, "positions", shards[si]["sae_idx"][ri].shape[0] - 10,
+          "norm", round(z[t].norm().item(), 2),
+          "nonzero", int((z[t] != 0).sum()))
+print("interaction norm", round(inter.norm().item(), 4))
+print("interaction nonzero", int((inter != 0).sum()))
+print("ratio", round((inter.norm() / torch.stack(list(z.values())).norm(dim=1).mean()).item(), 4))
